@@ -909,12 +909,34 @@ def render_sma_dashboard() -> None:
         st.error(f"Need at least {SMA_WEEKS} weekly closes per ticker to compute the SMA.")
         return
 
+    st.subheader("200W SMA Watchlist")
+    st.caption("Click a row to load that ticker into the drilldown below.")
+    table_event = st.dataframe(
+        format_sma_table(sma_table),
+        use_container_width=True,
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="sma_watchlist_table",
+    )
+    selected_rows = table_event.selection.rows
+    if selected_rows:
+        selected_from_table = sma_table.iloc[selected_rows[0]]["Ticker"]
+        st.session_state["sma_selected_ticker"] = selected_from_table
+
+    tickers_for_drilldown = sma_table["Ticker"].tolist()
+    current_selection = st.session_state.get("sma_selected_ticker", tickers_for_drilldown[0])
+    if current_selection not in tickers_for_drilldown:
+        current_selection = tickers_for_drilldown[0]
+
     selected = st.selectbox(
         "Ticker drilldown",
-        sma_table["Ticker"].tolist(),
-        index=0,
+        tickers_for_drilldown,
+        index=tickers_for_drilldown.index(current_selection),
         format_func=instrument_label,
     )
+    st.session_state["sma_selected_ticker"] = selected
+
     frame = selected_sma_frame(weekly_prices, selected)
     latest_row = sma_table.loc[sma_table["Ticker"].eq(selected)].iloc[0]
 
@@ -926,9 +948,6 @@ def render_sma_dashboard() -> None:
 
     st.plotly_chart(plot_sma_price(frame, selected), use_container_width=True)
     st.plotly_chart(plot_sma_distance(frame, selected), use_container_width=True)
-
-    st.subheader("200W SMA Watchlist")
-    st.dataframe(format_sma_table(sma_table), use_container_width=True, hide_index=True)
 
 
 def sidebar_controls() -> tuple[list[str], date, date]:
