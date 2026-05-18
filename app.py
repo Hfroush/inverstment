@@ -174,7 +174,13 @@ def page_setup() -> None:
         <style>
         .block-container { padding-top: 1.4rem; }
         [data-testid="stMetricValue"] { font-size: 1.8rem; }
-        .small-note { color: #5f6368; font-size: 0.9rem; }
+        .small-note { color: #9aa7b8; font-size: 0.9rem; }
+        div[data-testid="stMetric"] {
+            border: 1px solid rgba(154, 167, 184, 0.18);
+            border-radius: 8px;
+            padding: 0.75rem 0.9rem;
+            background: rgba(255, 255, 255, 0.025);
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -330,13 +336,16 @@ def format_signal_table(signals: pd.DataFrame) -> pd.io.formats.style.Styler:
 
 
 def plot_momentum(signals: pd.DataFrame) -> go.Figure:
+    chart_data = signals.sort_values("Momentum").copy()
+    chart_data["Direction"] = np.where(chart_data["Momentum"] >= 0, "Long", "Short")
     fig = px.bar(
-        signals.sort_values("Momentum"),
+        chart_data,
         x="Momentum",
         y="Name",
-        color="Sector",
+        color="Direction",
+        color_discrete_map={"Long": "#2f9e67", "Short": "#c9463d"},
         orientation="h",
-        hover_data=["Ticker", "Signal", "Last Price", "Lookback Price", "Lookback Date"],
+        hover_data=["Ticker", "Sector", "Signal", "Last Price", "Lookback Price", "Lookback Date"],
         title="20-Bar Time Series Momentum by Instrument",
     )
     fig.add_vline(x=0, line_width=1, line_dash="dash", line_color="#3c4043")
@@ -345,7 +354,7 @@ def plot_momentum(signals: pd.DataFrame) -> go.Figure:
         yaxis_title="",
         xaxis_title="price[-1] / price[-20] - 1",
         height=max(520, 26 * len(signals)),
-        legend_title_text="Asset Class",
+        legend_title_text="Signal",
     )
     return fig
 
@@ -764,7 +773,7 @@ def render_research_lab(default_tickers: list[str]) -> None:
 
     end = date.today()
     start = end - timedelta(days=round(years * 365.25))
-    with st.spinner("Downloading research history from Yahoo Finance..."):
+    with st.spinner(f"Loading {years} years of daily history for research lab..."):
         prices = download_prices(tuple(lab_tickers), start, end)
 
     if prices.empty:
@@ -779,6 +788,7 @@ def render_research_lab(default_tickers: list[str]) -> None:
     tabs = st.tabs(["Backtesting", "Paper Trading", "Walk-Forward", "Monte Carlo"])
 
     with tabs[0]:
+        st.caption("Historical simulation of the time-series momentum rule with one-bar signal delay and turnover costs.")
         metrics = performance_metrics(strategy_returns)
         m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric("Total Return", f"{metrics['Total Return']:.1%}")
@@ -791,6 +801,7 @@ def render_research_lab(default_tickers: list[str]) -> None:
         st.dataframe(metrics_frame(metrics), use_container_width=True, hide_index=True)
 
     with tabs[1]:
+        st.caption("Current no-money target portfolio showing what the strategy would hold on the next session.")
         paper = paper_portfolio_table(momentum, weights)
         if paper.empty:
             st.info("No active paper positions on the latest signal date.")
@@ -808,6 +819,7 @@ def render_research_lab(default_tickers: list[str]) -> None:
             st.caption("Paper weights are target positions for the next trading session. No orders are sent.")
 
     with tabs[2]:
+        st.caption("Rolling train/test windows that show whether performance persists outside the fitting period.")
         train_months = st.slider("Training window (months)", 6, 60, 24)
         test_months = st.slider("Test window (months)", 1, 24, 6)
         wf = walk_forward_table(strategy_returns, train_months, test_months)
@@ -832,6 +844,7 @@ def render_research_lab(default_tickers: list[str]) -> None:
             st.plotly_chart(fig, use_container_width=True)
 
     with tabs[3]:
+        st.caption("Bootstrap resampling of realized strategy returns to stress-test path dependence and drawdown risk.")
         simulations = st.slider("Simulations", 100, 3000, 1000, step=100)
         seed = st.number_input("Random seed", min_value=0, max_value=999999, value=42, step=1)
         paths = monte_carlo_paths(strategy_returns, simulations, int(seed))
@@ -880,7 +893,7 @@ def render_sma_dashboard() -> None:
 
     end = date.today()
     start = date(2001, 1, 1)
-    with st.spinner("Downloading weekly equity data from Yahoo Finance..."):
+    with st.spinner(f"Loading weekly trend history for {len(selected_tickers)} instruments..."):
         weekly_prices = download_weekly_prices(tuple(selected_tickers), start, end)
 
     if weekly_prices.empty:
@@ -919,7 +932,7 @@ def render_sma_dashboard() -> None:
 
 
 def sidebar_controls() -> tuple[list[str], date, date]:
-    st.sidebar.header("Universe")
+    st.sidebar.header("Momentum Universe")
     sectors = sorted({item.sector for item in UNIVERSE})
     chosen_sectors = st.sidebar.multiselect(
         "Asset classes",
@@ -927,16 +940,17 @@ def sidebar_controls() -> tuple[list[str], date, date]:
         default=sectors,
     )
     available = [item for item in UNIVERSE if item.sector in chosen_sectors]
-    chosen_tickers = st.sidebar.multiselect(
-        "Contracts",
-        [item.ticker for item in available],
-        default=[item.ticker for item in available],
-        format_func=lambda ticker: f"{ticker} - {INSTRUMENTS[ticker].name}",
-    )
+    with st.sidebar.expander("Individual instruments", expanded=False):
+        chosen_tickers = st.multiselect(
+            "Included instruments",
+            [item.ticker for item in available],
+            default=[item.ticker for item in available],
+            format_func=instrument_label,
+        )
 
-    st.sidebar.header("Data")
-    end = st.sidebar.date_input("End date", value=date.today())
-    months = st.sidebar.slider("History window (months)", 2, 36, 12)
+    with st.sidebar.expander("Settings", expanded=False):
+        end = st.date_input("End date", value=date.today())
+        months = st.slider("History window (months)", 2, 36, 12)
     start = end - timedelta(days=round(months * 30.5))
 
     st.sidebar.markdown(
@@ -947,26 +961,28 @@ def sidebar_controls() -> tuple[list[str], date, date]:
     return chosen_tickers, start, end
 
 
-def main() -> None:
-    page_setup()
+def prior_average_momentum(prices: pd.DataFrame) -> float:
+    prior = prices.iloc[:-1]
+    if len(prior) <= LOOKBACK_BARS:
+        return np.nan
+    prior_signals = build_signal_table(prior)
+    if prior_signals.empty:
+        return np.nan
+    return float(prior_signals["Momentum"].mean())
 
-    st.title("Time Series Momentum Dashboard")
-    st.caption(
-        "Cross-asset futures momentum using Yahoo Finance data. "
-        "Signals are descriptive research outputs, not investment advice."
-    )
 
+def render_momentum_dashboard() -> list[str]:
     chosen_tickers, start, end = sidebar_controls()
     if not chosen_tickers:
-        st.info("Choose at least one contract from the sidebar.")
-        return
+        st.info("Choose at least one instrument from the sidebar.")
+        return []
 
-    with st.spinner("Downloading futures data from Yahoo Finance..."):
+    with st.spinner(f"Loading daily prices for {len(chosen_tickers)} momentum instruments..."):
         prices = download_prices(tuple(chosen_tickers), start, end)
 
     if prices.empty:
         st.error("No price data returned. Try a longer history window or fewer contracts.")
-        return
+        return chosen_tickers
 
     missing = sorted(set(chosen_tickers) - set(prices.columns))
     if missing:
@@ -979,20 +995,26 @@ def main() -> None:
     signals = build_signal_table(prices)
     if signals.empty:
         st.error(f"Need at least {LOOKBACK_BARS} observations per contract to compute momentum.")
-        return
+        return chosen_tickers
 
     summary = sector_summary(signals)
     longs = int((signals["Signal"] == "Long").sum())
     shorts = int((signals["Signal"] == "Short").sum())
     avg_mom = signals["Momentum"].mean()
+    prior_avg_mom = prior_average_momentum(prices)
+    avg_mom_delta = None if pd.isna(prior_avg_mom) else f"{avg_mom - prior_avg_mom:+.2%} vs prior bar"
+    long_share = longs / len(signals) if len(signals) else np.nan
+    long_share_delta = None if pd.isna(long_share) else f"{long_share - 0.5:+.0%} vs 50/50"
+    short_share = shorts / len(signals) if len(signals) else np.nan
+    short_share_delta = None if pd.isna(short_share) else f"{short_share - 0.5:+.0%} vs 50/50"
     best = signals.iloc[0]
     worst = signals.iloc[-1]
 
     metric_cols = st.columns(5)
-    metric_cols[0].metric("Contracts", len(signals))
-    metric_cols[1].metric("Long Signals", longs)
-    metric_cols[2].metric("Short Signals", shorts)
-    metric_cols[3].metric("Average Momentum", f"{avg_mom:.2%}")
+    metric_cols[0].metric("Instruments", len(signals), delta=f"{len(missing)} missing")
+    metric_cols[1].metric("Long Signals", longs, delta=long_share_delta)
+    metric_cols[2].metric("Short Signals", shorts, delta=short_share_delta, delta_color="inverse")
+    metric_cols[3].metric("Average Momentum", f"{avg_mom:.2%}", delta=avg_mom_delta)
     metric_cols[4].metric("Last Price Date", str(signals["Last Date"].max()))
 
     st.divider()
@@ -1034,11 +1056,31 @@ def main() -> None:
             """
         )
 
-    st.divider()
-    render_research_lab(chosen_tickers)
+    return chosen_tickers
 
-    st.divider()
-    render_sma_dashboard()
+
+def main() -> None:
+    page_setup()
+
+    st.title("Investment Research Dashboard")
+    st.caption(
+        "Cross-asset momentum, 200-week trend analysis, and strategy research using Yahoo Finance data. "
+        "Research output only, not investment advice."
+    )
+
+    section = st.sidebar.radio(
+        "Section",
+        ["Momentum Dashboard", "Research Lab", "200W SMA Dashboard"],
+        index=0,
+    )
+
+    if section == "Momentum Dashboard":
+        render_momentum_dashboard()
+    elif section == "Research Lab":
+        default_tickers = [item.ticker for item in UNIVERSE[:24]]
+        render_research_lab(default_tickers)
+    else:
+        render_sma_dashboard()
 
 
 if __name__ == "__main__":
