@@ -1054,14 +1054,33 @@ def render_momentum_dashboard() -> list[str]:
         )
 
     st.subheader("Signal Table")
-    st.dataframe(format_signal_table(signals), use_container_width=True, hide_index=True)
+    st.caption("Click a row to load that instrument into the drilldown below.")
+    table_event = st.dataframe(
+        format_signal_table(signals),
+        use_container_width=True,
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="momentum_signal_table",
+    )
+    selected_rows = table_event.selection.rows
+    if selected_rows:
+        selected_from_table = signals.iloc[selected_rows[0]]["Ticker"]
+        st.session_state["momentum_selected_ticker"] = selected_from_table
+
+    tickers_for_drilldown = signals["Ticker"].tolist()
+    current_selection = st.session_state.get("momentum_selected_ticker", tickers_for_drilldown[0])
+    if current_selection not in tickers_for_drilldown:
+        current_selection = tickers_for_drilldown[0]
 
     st.subheader("Single Contract Drilldown")
     selected = st.selectbox(
         "Contract",
-        signals["Ticker"].tolist(),
-        format_func=lambda ticker: f"{ticker} - {INSTRUMENTS.get(ticker, Instrument(ticker, ticker, 'Custom')).name}",
+        tickers_for_drilldown,
+        index=tickers_for_drilldown.index(current_selection),
+        format_func=instrument_label,
     )
+    st.session_state["momentum_selected_ticker"] = selected
     st.plotly_chart(plot_price_history(prices, selected), use_container_width=True)
 
     with st.expander("Method notes"):
