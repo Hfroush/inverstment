@@ -29,6 +29,13 @@ universe:
 - Distance from the 200-week trend
 - Original long-horizon compounder watchlist with custom ticker input
 
+The strategy research lab adds:
+
+- Historical backtesting for the 20-bar time-series momentum strategy
+- Forward testing / paper trading target weights
+- Walk-forward analysis with rolling train/test windows
+- Monte Carlo bootstrap stress tests of realized strategy returns
+
 ## Run
 
 ```bash

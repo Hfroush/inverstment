@@ -534,6 +534,321 @@ def format_sma_table(table: pd.DataFrame) -> pd.io.formats.style.Styler:
     )
 
 
+def compute_strategy_returns(
+    prices: pd.DataFrame,
+    lookback: int,
+    cost_bps: float,
+) -> tuple[pd.Series, pd.DataFrame, pd.DataFrame, pd.Series]:
+    returns = prices.pct_change()
+    momentum = prices / prices.shift(lookback) - 1
+    if momentum.dropna(how="all").empty:
+        return pd.Series(dtype=float), pd.DataFrame(), pd.DataFrame(), pd.Series(dtype=float)
+    positions = np.sign(momentum).shift(1).replace([np.inf, -np.inf], np.nan).fillna(0)
+    active_counts = positions.abs().sum(axis=1).replace(0, np.nan)
+    weights = positions.div(active_counts, axis=0).fillna(0)
+    gross_returns = (weights * returns).sum(axis=1).fillna(0)
+    turnover = weights.diff().abs().sum(axis=1).fillna(0)
+    net_returns = gross_returns - turnover * (cost_bps / 10000)
+    net_returns = net_returns.loc[net_returns.index >= momentum.dropna(how="all").index.min()]
+    return net_returns, weights.loc[net_returns.index], momentum.loc[net_returns.index], turnover.loc[net_returns.index]
+
+
+def performance_metrics(returns: pd.Series) -> dict[str, float]:
+    returns = returns.dropna()
+    if returns.empty:
+        return {
+            "Total Return": np.nan,
+            "Annual Return": np.nan,
+            "Annual Vol": np.nan,
+            "Sharpe": np.nan,
+            "Max Drawdown": np.nan,
+            "Win Rate": np.nan,
+        }
+    equity = (1 + returns).cumprod()
+    annual_return = equity.iloc[-1] ** (252 / max(len(returns), 1)) - 1
+    annual_vol = returns.std() * np.sqrt(252)
+    sharpe = annual_return / annual_vol if annual_vol else np.nan
+    drawdown = equity / equity.cummax() - 1
+    return {
+        "Total Return": equity.iloc[-1] - 1,
+        "Annual Return": annual_return,
+        "Annual Vol": annual_vol,
+        "Sharpe": sharpe,
+        "Max Drawdown": drawdown.min(),
+        "Win Rate": (returns > 0).mean(),
+    }
+
+
+def metrics_frame(metrics: dict[str, float]) -> pd.DataFrame:
+    rows = []
+    for key, value in metrics.items():
+        if key == "Sharpe":
+            shown = "n/a" if pd.isna(value) else f"{value:.2f}"
+        else:
+            shown = "n/a" if pd.isna(value) else f"{value:.1%}"
+        rows.append({"Metric": key, "Value": shown})
+    return pd.DataFrame(rows)
+
+
+def plot_equity_curve(strategy_returns: pd.Series) -> go.Figure:
+    equity = (1 + strategy_returns.dropna()).cumprod()
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=equity.index, y=equity, mode="lines", name="Strategy"))
+    fig.update_layout(
+        title="Backtest Equity Curve",
+        xaxis_title="",
+        yaxis_title="Growth of $1",
+        height=420,
+    )
+    return fig
+
+
+def plot_drawdown(strategy_returns: pd.Series) -> go.Figure:
+    equity = (1 + strategy_returns.dropna()).cumprod()
+    drawdown = equity / equity.cummax() - 1
+    fig = px.area(
+        x=drawdown.index,
+        y=drawdown,
+        title="Strategy Drawdown",
+        labels={"x": "", "y": "Drawdown"},
+    )
+    fig.update_layout(yaxis_tickformat=".0%", height=300, showlegend=False)
+    return fig
+
+
+def paper_portfolio_table(momentum: pd.DataFrame, weights: pd.DataFrame) -> pd.DataFrame:
+    latest_momentum = momentum.dropna(how="all").iloc[-1]
+    latest_weights = weights.reindex(momentum.index).ffill().iloc[-1]
+    table = pd.DataFrame(
+        {
+            "Ticker": latest_momentum.index,
+            "Name": [instrument_name(ticker) for ticker in latest_momentum.index],
+            "Sector": [instrument_sector(ticker) for ticker in latest_momentum.index],
+            "Momentum": latest_momentum.values,
+            "Paper Weight": latest_weights.reindex(latest_momentum.index).fillna(0).values,
+        }
+    )
+    table = table.loc[table["Paper Weight"].abs() > 0].copy()
+    table["Paper Signal"] = np.where(table["Paper Weight"] > 0, "Long", "Short")
+    return table.sort_values("Paper Weight", ascending=False).reset_index(drop=True)
+
+
+def format_paper_table(table: pd.DataFrame) -> pd.io.formats.style.Styler:
+    return table[
+        ["Ticker", "Name", "Sector", "Paper Signal", "Momentum", "Paper Weight"]
+    ].style.format({"Momentum": "{:.2%}", "Paper Weight": "{:.2%}"})
+
+
+def walk_forward_table(
+    strategy_returns: pd.Series,
+    train_months: int,
+    test_months: int,
+) -> pd.DataFrame:
+    returns = strategy_returns.dropna()
+    if returns.empty:
+        return pd.DataFrame()
+
+    rows = []
+    start = returns.index.min()
+    end = returns.index.max()
+    train_offset = pd.DateOffset(months=train_months)
+    test_offset = pd.DateOffset(months=test_months)
+    window_start = start
+
+    while window_start + train_offset + test_offset <= end:
+        train_start = window_start
+        train_end = train_start + train_offset
+        test_end = train_end + test_offset
+        train_returns = returns.loc[(returns.index >= train_start) & (returns.index < train_end)]
+        test_returns = returns.loc[(returns.index >= train_end) & (returns.index < test_end)]
+        if len(train_returns) > 20 and len(test_returns) > 10:
+            train_metrics = performance_metrics(train_returns)
+            test_metrics = performance_metrics(test_returns)
+            rows.append(
+                {
+                    "Train Start": train_start.date(),
+                    "Train End": train_end.date(),
+                    "Test End": test_end.date(),
+                    "Train Sharpe": train_metrics["Sharpe"],
+                    "Test Sharpe": test_metrics["Sharpe"],
+                    "Test Return": test_metrics["Total Return"],
+                    "Test Max DD": test_metrics["Max Drawdown"],
+                    "Test Win Rate": test_metrics["Win Rate"],
+                }
+            )
+        window_start = window_start + test_offset
+
+    return pd.DataFrame(rows)
+
+
+def monte_carlo_paths(
+    strategy_returns: pd.Series,
+    simulations: int,
+    seed: int,
+) -> pd.DataFrame:
+    returns = strategy_returns.dropna().to_numpy()
+    if len(returns) == 0:
+        return pd.DataFrame()
+    rng = np.random.default_rng(seed)
+    sampled = rng.choice(returns, size=(len(returns), simulations), replace=True)
+    paths = pd.DataFrame((1 + sampled).cumprod(axis=0), index=strategy_returns.dropna().index)
+    return paths
+
+
+def monte_carlo_summary(paths: pd.DataFrame) -> pd.DataFrame:
+    if paths.empty:
+        return pd.DataFrame()
+    terminal = paths.iloc[-1] - 1
+    max_drawdowns = paths.div(paths.cummax()).sub(1).min()
+    return pd.DataFrame(
+        {
+            "Metric": [
+                "Terminal Return p5",
+                "Terminal Return p50",
+                "Terminal Return p95",
+                "Max Drawdown p5",
+                "Max Drawdown p50",
+                "Max Drawdown p95",
+            ],
+            "Value": [
+                np.percentile(terminal, 5),
+                np.percentile(terminal, 50),
+                np.percentile(terminal, 95),
+                np.percentile(max_drawdowns, 5),
+                np.percentile(max_drawdowns, 50),
+                np.percentile(max_drawdowns, 95),
+            ],
+        }
+    )
+
+
+def plot_monte_carlo(paths: pd.DataFrame) -> go.Figure:
+    fig = go.Figure()
+    if paths.empty:
+        return fig
+    quantiles = paths.quantile([0.05, 0.5, 0.95], axis=1).T
+    fig.add_trace(go.Scatter(x=quantiles.index, y=quantiles[0.95], mode="lines", name="95th percentile"))
+    fig.add_trace(go.Scatter(x=quantiles.index, y=quantiles[0.5], mode="lines", name="Median"))
+    fig.add_trace(go.Scatter(x=quantiles.index, y=quantiles[0.05], mode="lines", name="5th percentile"))
+    fig.update_layout(
+        title="Monte Carlo Resampled Equity Paths",
+        xaxis_title="",
+        yaxis_title="Growth of $1",
+        height=420,
+    )
+    return fig
+
+
+def render_research_lab(default_tickers: list[str]) -> None:
+    st.header("Strategy Research Lab")
+    st.caption(
+        "Backtest, paper trade, walk-forward test, and stress-test the 20-bar time-series momentum strategy."
+    )
+
+    lab_cols = st.columns([0.7, 0.3])
+    with lab_cols[0]:
+        lab_tickers = st.multiselect(
+            "Research universe",
+            [item.ticker for item in UNIVERSE],
+            default=default_tickers[: min(len(default_tickers), 24)],
+            format_func=instrument_label,
+        )
+    with lab_cols[1]:
+        years = st.slider("Backtest history (years)", 2, 20, 10)
+        lookback = st.slider("Momentum lookback (bars)", 5, 252, LOOKBACK_BARS)
+        cost_bps = st.slider("Trading cost (bps per turnover)", 0.0, 50.0, 5.0, 0.5)
+
+    if not lab_tickers:
+        st.info("Choose at least one instrument for the research lab.")
+        return
+
+    end = date.today()
+    start = end - timedelta(days=round(years * 365.25))
+    with st.spinner("Downloading research history from Yahoo Finance..."):
+        prices = download_prices(tuple(lab_tickers), start, end)
+
+    if prices.empty:
+        st.error("No research data returned. Try fewer symbols or a shorter history window.")
+        return
+
+    strategy_returns, weights, momentum, turnover = compute_strategy_returns(prices, lookback, cost_bps)
+    if strategy_returns.empty:
+        st.error("Not enough history to run the strategy with the selected lookback.")
+        return
+
+    tabs = st.tabs(["Backtesting", "Paper Trading", "Walk-Forward", "Monte Carlo"])
+
+    with tabs[0]:
+        metrics = performance_metrics(strategy_returns)
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Total Return", f"{metrics['Total Return']:.1%}")
+        m2.metric("Annual Return", f"{metrics['Annual Return']:.1%}")
+        m3.metric("Annual Vol", f"{metrics['Annual Vol']:.1%}")
+        m4.metric("Sharpe", f"{metrics['Sharpe']:.2f}")
+        m5.metric("Max Drawdown", f"{metrics['Max Drawdown']:.1%}")
+        st.plotly_chart(plot_equity_curve(strategy_returns), use_container_width=True)
+        st.plotly_chart(plot_drawdown(strategy_returns), use_container_width=True)
+        st.dataframe(metrics_frame(metrics), use_container_width=True, hide_index=True)
+
+    with tabs[1]:
+        paper = paper_portfolio_table(momentum, weights)
+        if paper.empty:
+            st.info("No active paper positions on the latest signal date.")
+        else:
+            gross = paper["Paper Weight"].abs().sum()
+            longs = int((paper["Paper Weight"] > 0).sum())
+            shorts = int((paper["Paper Weight"] < 0).sum())
+            latest_date = momentum.dropna(how="all").index[-1].date()
+            p1, p2, p3, p4 = st.columns(4)
+            p1.metric("Paper Date", str(latest_date))
+            p2.metric("Gross Exposure", f"{gross:.0%}")
+            p3.metric("Longs", longs)
+            p4.metric("Shorts", shorts)
+            st.dataframe(format_paper_table(paper), use_container_width=True, hide_index=True)
+            st.caption("Paper weights are target positions for the next trading session. No orders are sent.")
+
+    with tabs[2]:
+        train_months = st.slider("Training window (months)", 6, 60, 24)
+        test_months = st.slider("Test window (months)", 1, 24, 6)
+        wf = walk_forward_table(strategy_returns, train_months, test_months)
+        if wf.empty:
+            st.info("Not enough history for the selected walk-forward windows.")
+        else:
+            st.dataframe(
+                wf.style.format(
+                    {
+                        "Train Sharpe": "{:.2f}",
+                        "Test Sharpe": "{:.2f}",
+                        "Test Return": "{:.1%}",
+                        "Test Max DD": "{:.1%}",
+                        "Test Win Rate": "{:.1%}",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+            fig = px.bar(wf, x="Test End", y="Test Sharpe", title="Walk-Forward Test Sharpe by Window")
+            fig.add_hline(y=0, line_width=1, line_dash="dash", line_color="#3c4043")
+            st.plotly_chart(fig, use_container_width=True)
+
+    with tabs[3]:
+        simulations = st.slider("Simulations", 100, 3000, 1000, step=100)
+        seed = st.number_input("Random seed", min_value=0, max_value=999999, value=42, step=1)
+        paths = monte_carlo_paths(strategy_returns, simulations, int(seed))
+        summary = monte_carlo_summary(paths)
+        st.plotly_chart(plot_monte_carlo(paths), use_container_width=True)
+        if not summary.empty:
+            st.dataframe(
+                summary.style.format({"Value": "{:.1%}"}),
+                use_container_width=True,
+                hide_index=True,
+            )
+        st.caption(
+            "Monte Carlo uses bootstrap resampling of realized strategy returns. "
+            "It tests path sensitivity, not a full market microstructure model."
+        )
+
+
 def render_sma_dashboard() -> None:
     st.header("200-Week SMA Dashboard")
     st.caption(
@@ -718,6 +1033,9 @@ def main() -> None:
             - Futures prices can contain contract-roll effects, missing data, and Yahoo ticker availability gaps.
             """
         )
+
+    st.divider()
+    render_research_lab(chosen_tickers)
 
     st.divider()
     render_sma_dashboard()
